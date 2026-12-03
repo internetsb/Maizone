@@ -14,11 +14,11 @@
   },
   "host_application": {
     "min_version": "1.0.0",
-    "max_version": "1.99.99"
+    "max_version": "1.4.99"
   },
   "sdk": {
     "min_version": "1.0.0",
-    "max_version": "2.99.99"
+    "max_version": "2.22.99"
   },
   "dependencies": [
     {
