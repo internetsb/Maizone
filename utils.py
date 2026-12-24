@@ -634,6 +634,7 @@ async def reply_feed() -> Tuple[bool, str]:
         for comment in list_to_reply:
             await asyncio.sleep(3 + random.random())
             comment_qq = str(comment.get('qq_account', ''))
+            send_started = False
             try:
                 try:
                     comment_user_info = await plugin_context.ctx.db.get(model_name="PersonInfo", filters={"user_id": comment_qq})  # type: ignore
@@ -658,6 +659,7 @@ async def reply_feed() -> Tuple[bool, str]:
                 response = await plugin_context.ctx.llm.generate(prompt, task_name=config.plugin.text_model)  # type: ignore
                 reply_message = response.get("response", "")
                 await renew_cookies(config.plugin.http_host, config.plugin.http_port, config.plugin.napcat_token)
+                send_started = True
                 result = await qzone.reply(
                     fid,
                     target_qq,
@@ -666,15 +668,21 @@ async def reply_feed() -> Tuple[bool, str]:
                     reply_message,
                     comment['comment_tid'],
                 )
-                if result:
+                if result is True:
+                    await _mark_processed(fid, comment['comment_tid'])
                     logger.info(f"成功回复{comment['nickname']}的评论'{comment['content'][:30]}...'：{reply_message}")
                     reply_count += 1
+                elif result is False:
+                    logger.error(f"回复{comment['nickname']}的评论'{comment['content'][:30]}...'失败，下轮重试")
                 else:
-                    logger.error(f"回复{comment['nickname']}的评论'{comment['content'][:30]}...'失败")
+                    # 请求已发出但未确认送达，沿用去重记录避免重复发送。
+                    await _mark_processed(fid, comment['comment_tid'])
+                    logger.warning(f"评论{comment['comment_tid']}投递结果未知，不自动重试")
             except Exception as e:
                 logger.error(f"回复评论{comment.get('comment_tid')}时出错: {str(e)}")
-            # 无论成功与否都立即落盘标记，避免下一轮重复回复同一条评论
-            await _mark_processed(fid, comment['comment_tid'])
+                if send_started:
+                    await _mark_processed(fid, comment['comment_tid'])
+                    logger.warning(f"评论{comment['comment_tid']}投递结果未知，不自动重试")
     return True, f"回复了{reply_count}条新评论"
 
 
