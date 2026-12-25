@@ -517,7 +517,7 @@ class QzoneAPI:
         target_comment_qq: str,
         content: str,
         comment_tid: str,
-    ) -> bool:
+    ) -> bool | None:
         """
         回复指定评论。
 
@@ -530,7 +530,7 @@ class QzoneAPI:
             comment_tid (str): 评论的唯一标识ID。
 
         Returns:
-            bool: 如果回复成功返回True，否则返回False。
+            bool | None: 成功返回 True，明确拒绝返回 False，投递结果未知返回 None。
         """
         uin = self.uin
         if not target_comment_qq or not comment_tid:
@@ -573,14 +573,17 @@ class QzoneAPI:
                 },
                 cookies=self.cookies
             )
-        if res.status_code == 200:
-            if extract_code_html(res.text) != 0:
-                logger.error("回复失败" + res.text)
-                return False
-            return True
-        else:
-            logger.error(f"回复失败，错误码: {res.status_code}")
+        if res.status_code != 200:
+            logger.error(f"回复结果未知，HTTP 状态码: {res.status_code}")
+            return None
+        code = extract_code_html(res.text)
+        if type(code) is not int:
+            logger.error("回复结果未知，未收到有效响应码")
+            return None
+        if code != 0:
+            logger.error("回复失败" + res.text)
             return False
+        return True
 
     async def get_list(self, target_qq: str, num: int, filter: bool = True) -> list[dict[str, Any]]:
         """
