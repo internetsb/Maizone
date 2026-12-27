@@ -496,7 +496,7 @@ async def monitor_read_feed() -> Tuple[bool, list[dict[str, Any]]]:
         return False, [{"error": "无法创建QzoneAPI实例"}]
     # 获取说说列表
     logger.info("正在阅读空间...")
-    feeds_list = await qzone.get_qzone_list()
+    feeds_list = await qzone.get_qzone_list(skip_tids=set(processed_list))
     # 检查是否获取失败
     if isinstance(feeds_list, list) and len(feeds_list) > 0 and isinstance(feeds_list[0], dict) and feeds_list[0].get("error"):
         logger.error(f"获取说说列表失败，错误信息：{feeds_list[0]['error']}")
@@ -511,7 +511,7 @@ async def monitor_read_feed() -> Tuple[bool, list[dict[str, Any]]]:
             logger.info(f"跳过黑名单QQ {feed['target_qq']} 的说说")
             continue
         fid = feed["tid"]
-        if fid in processed_list:
+        if feed.get("skipped") or fid in processed_list:
             # 已处理过：touch一次保持LRU活跃，防止仍在动态页中的说说被裁剪淘汰后重复评论
             await _mark_processed(fid)
             continue
