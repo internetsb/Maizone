@@ -780,11 +780,14 @@ class QzoneAPI:
             logger.error(str(json_data))
             return [{"error": f'{e},你没有看到任何东西'}]
 
-    async def get_qzone_list(self) -> list[dict[str, Any]]:
+    async def get_qzone_list(self, *, skip_tids: set[str] | None = None) -> list[dict[str, Any]]:
         """
-        获取自己的QQ空间下，好友最新的几条说说，过滤自己的说说，不过滤已读说说
+        获取自己的QQ空间下，好友最新的几条说说，过滤自己的说说。
+        Args:
+            skip_tids: 已处理的说说ID集合，命中时跳过详情和媒体读取。
         Returns:
             list[dict[str, Any]]: 包含说说信息的字典列表，每条字典包含目标QQ号（target_qq）、说说ID(tid)、内容(content)、图片描述(images)、视频url(videos)、转发内容(rt_con)及评论内容(comments)。
+            命中 skip_tids 的说说只返回 target_qq、tid 和 skipped=True。
         """
         async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
             res = await client.request(
@@ -852,7 +855,9 @@ class QzoneAPI:
                 if not target_qq or not tid:
                     logger.error(f"无效的说说数据: target_qq={target_qq}, tid={tid}")
                     continue
-                # print(feed)
+                if skip_tids and str(tid) in skip_tids:
+                    feeds_list.append({'target_qq': str(target_qq), 'tid': str(tid), 'skipped': True})
+                    continue
 
                 html_content = feed.get('html', '')
                 if not html_content:

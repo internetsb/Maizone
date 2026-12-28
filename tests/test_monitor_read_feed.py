@@ -1,0 +1,181 @@
+"""Offline regression for #52, through the scheduled Qzone feed scan."""
+
+import asyncio
+import base64
+import importlib
+import json
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from maibot_sdk.capabilities.llm import LLMCapability
+
+
+ROOT = Path(__file__).resolve().parents[1]
+AUTHOR = "222222"
+PLACEHOLDER = "功能内测中，内容暂不支持查看。"
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a92kAAAAASUVORK5CYII="
+GIF = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+
+def desktop_feed(tid, text=""):
+    return {
+        "appid": 311,
+        "uin": AUTHOR,
+        "key": tid,
+        "feedstime": "今天12:26",
+        "html": f'<div class="f-info">{text}</div>'
+                f'<div class="img-box"><img src="https://example.test/{tid}.png"></div>',
+    }
+
+
+@pytest.fixture
+def scan(monkeypatch, tmp_path):
+    package = ModuleType("maizone_scan_test")
+    package.__path__ = [str(ROOT)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    utils = importlib.import_module(f"{package.__name__}.utils")
+    qzone = importlib.import_module(f"{package.__name__}.qzone_api")
+    tasks = importlib.import_module(f"{package.__name__}.tasks")
+    vision = importlib.import_module(f"{package.__name__}.vision")
+    state = SimpleNamespace(feeds=[], details=[], downloads=[], vlm=[], prompts=[], failure=None)
+    state_file = tmp_path / "processed_list.json"
+    state_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(utils, "_processed_list_path", lambda: str(state_file))
+    monkeypatch.setattr(utils, "_processed_list_cache", None)
+    monkeypatch.setattr(utils, "_processed_list_lock", asyncio.Lock())
+    monkeypatch.setattr(utils, "_MAX_PROCESSED_FEEDS", 2)
+    monkeypatch.setattr(utils, "renew_cookies", AsyncMock())
+    monkeypatch.setattr(utils, "asyncio", SimpleNamespace(sleep=AsyncMock()))
+
+    async def call_capability(capability, **payload):
+        assert capability == "llm.generate"
+        if payload["task_name"] == "vlm":
+            state.vlm.append(payload["prompt"][0]["content"][1]["image_base64"])
+            if state.failure == "vision":
+                return {"success": False, "response": ""}
+            return {"success": True, "response": "一张测试图"}
+        assert payload["task_name"] == "test"
+        state.prompts.append(payload["prompt"])
+        return {"success": True, "response": "测试评论"}
+
+    llm = LLMCapability(SimpleNamespace(call_capability=call_capability))
+    logger = Mock()
+    plugin = SimpleNamespace(
+        config=SimpleNamespace(
+            auto_read=SimpleNamespace(interval=1, silent_duration=""),
+            auto_reply=SimpleNamespace(enable_auto_reply=False),
+            authority=SimpleNamespace(
+                auto_read_authority_type="blacklist", auto_read_whitelist=[], auto_read_blacklist=[],
+            ),
+            plugin=SimpleNamespace(http_host="", http_port=0, napcat_token="", text_model="test"),
+            read=SimpleNamespace(
+                like_probability=1, comment_probability=1, allow_skip_comment=False,
+                prompt="{content}", rt_prompt="{content} {rt_con}",
+            ),
+        ),
+        ctx=SimpleNamespace(logger=logger, llm=llm, db=SimpleNamespace(get=AsyncMock(return_value=[]))),
+        personality="", reply_style="",
+    )
+    monkeypatch.setattr(utils, "plugin_context", plugin)
+    monkeypatch.setattr(tasks, "logger", logger)
+    api = qzone.QzoneAPI({"uin": "o00111111", "p_skey": "fixture"})
+    monkeypatch.setattr(utils, "create_qzone_api", lambda: api)
+    state.comment = AsyncMock(return_value=True)
+    state.like = AsyncMock(return_value=True)
+    monkeypatch.setattr(api, "comment", state.comment)
+    monkeypatch.setattr(api, "like", state.like)
+
+    def respond(request):
+        assert request.method == "GET"
+        if request.url.path.endswith("feeds3_html_more"):
+            return httpx.Response(200, json={"code": 0, "data": {"data": state.feeds}})
+        if request.url.path.endswith("emotion_cgi_msgdetail_v6"):
+            tid = request.url.params["tid"]
+            state.details.append(tid)
+            assert request.url.params["uin"] == AUTHOR
+            if state.failure == "detail":
+                return httpx.Response(503)
+            return httpx.Response(200, json={
+                "code": 0, "uin": AUTHOR, "tid": tid, "pic": [{"url1": f"https://example.test/{tid}.png"}],
+            })
+        assert request.url.host == "example.test"
+        state.downloads.append(request.url.path)
+        if state.failure == "download":
+            return httpx.Response(503)
+        return httpx.Response(200, content=base64.b64decode(PNG if request.url.path == "/7.png" else GIF))
+
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(qzone.httpx, "AsyncClient", lambda *a, **kw: client(*a, **kw, transport=transport))
+
+    def cycle():
+        # Reload persisted IDs and clear the vision cache as on a process restart.
+        utils._processed_list_cache = None
+        qzone.set_image_manager(vision.SDKImageManager(llm))
+        monitor = tasks.FeedMonitor(plugin)
+        monitor.is_running = True
+
+        async def sleep(delay):
+            assert delay == 60
+            monitor.is_running = False
+
+        monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError))
+        asyncio.run(monitor._monitor_loop())
+        logger.error.assert_not_called()
+
+    state.cycle = cycle
+    state.state_file = state_file
+    return state
+
+
+def test_scan_skips_processed_media_and_refreshes_lru_after_restart(scan):
+    scan.state_file.write_text('{"7": [91], "older": []}', encoding="utf-8")
+    scan.feeds = [desktop_feed(7, "已读"), desktop_feed("new", "新说说")]
+
+    scan.cycle()
+    scan.cycle()
+
+    assert (len(scan.downloads), len(scan.vlm)) == (1, 1)
+    assert (scan.downloads, scan.vlm) == (["/new.png"], [GIF])
+    assert json.loads(scan.state_file.read_text(encoding="utf-8")) == {"7": [91], "new": []}
+    assert scan.prompts == ["新说说[图片描述：一张测试图]"]
+    scan.comment.assert_awaited_once_with("new", AUTHOR, "测试评论")
+    scan.like.assert_awaited_once_with("new", AUTHOR)
+
+
+def test_scan_skips_detail_and_media_for_processed_placeholder(scan):
+    scan.state_file.write_text('{"quoted": []}', encoding="utf-8")
+    scan.feeds = [desktop_feed("quoted", PLACEHOLDER)]
+
+    scan.cycle()
+
+    assert (len(scan.details), len(scan.downloads), len(scan.vlm)) == (0, 0, 0)
+    scan.comment.assert_not_awaited()
+    scan.like.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("failure", "counts_after_failure"),
+    [("detail", (1, 0, 0)), ("download", (1, 1, 0)), ("vision", (1, 1, 1))],
+)
+def test_scan_retries_unreadable_new_feed(scan, failure, counts_after_failure):
+    scan.feeds = [desktop_feed("retry", PLACEHOLDER)]
+    scan.failure = failure
+
+    scan.cycle()
+    assert json.loads(scan.state_file.read_text(encoding="utf-8")) == {}
+    assert (len(scan.details), len(scan.downloads), len(scan.vlm)) == counts_after_failure
+    scan.comment.assert_not_awaited()
+    scan.like.assert_not_awaited()
+
+    scan.failure = None
+    scan.cycle()
+    assert json.loads(scan.state_file.read_text(encoding="utf-8")) == {"retry": []}
+    assert (len(scan.details), len(scan.downloads), len(scan.vlm)) == tuple(n + 1 for n in counts_after_failure)
+    assert scan.prompts == ["[图片描述：一张测试图]"]
+    scan.comment.assert_awaited_once_with("retry", AUTHOR, "测试评论")
+    scan.like.assert_awaited_once_with("retry", AUTHOR)
