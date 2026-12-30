@@ -168,6 +168,17 @@ def _emotion_media_urls(msg: dict) -> tuple[list[str], list[str]]:
     return list(dict.fromkeys(images)), list(dict.fromkeys(videos))
 
 
+def _has_repost(msg: dict) -> bool:
+    """Recognize quote evidence; an empty rt_con is also used as a placeholder."""
+    repost = msg.get("rt_con")
+    if _repost_content(msg).strip():
+        return True
+    if not isinstance(repost, dict):
+        return False
+    images, videos = _emotion_media_urls(repost)
+    return bool(images or videos or (repost.get("uin") and repost.get("tid")))
+
+
 class QzoneAPI:
     # QQ空间url常量
     UPLOAD_IMAGE_URL = "https://up.qzone.qq.com/cgi-bin/upload/cgi_upload_image"
@@ -693,8 +704,8 @@ class QzoneAPI:
                     content = msg.get("content") or ""
                     logger.info(f"正在阅读说说内容: {content[:20]}...")
                     # 提取图片信息
-                    images = []
-                    async def append_image_description(url: str):
+                    images, image_origins = [], []
+                    async def append_image_description(url: str, origin: str):
                         if not url:
                             return
                         try:
@@ -704,12 +715,19 @@ class QzoneAPI:
                                 return
                             image_description = await image_manager.get_image_description(image_base64)
                             images.append(image_description)
+                            image_origins.append(origin)
                         except Exception as img_err:
                             logger.warning(f"获取图片描述失败: {img_err}")
 
                     image_urls, videos = _emotion_media_urls(msg)
+                    own_urls, _ = _emotion_media_urls({k: v for k, v in msg.items() if k != "rt_con"})
+                    is_repost = _has_repost(msg)
                     for url in image_urls:
-                        await append_image_description(url)
+                        if url in own_urls:
+                            origin = "unknown" if is_repost else "own"
+                        else:
+                            origin = "repost"
+                        await append_image_description(url, origin)
 
                     # 提取转发内容
                     rt_con = _repost_content(msg)
@@ -767,6 +785,8 @@ class QzoneAPI:
                                        "created_time": created_time,
                                        "content": content,
                                        "images": images,
+                                       "image_origins": image_origins,
+                                       "is_repost": is_repost,
                                        "videos": videos,
                                        "rt_con": rt_con,
                                        "comments": comments})
@@ -871,10 +891,16 @@ class QzoneAPI:
 
                 # 提取文字内容
                 text_div = soup.find('div', class_='f-info')
-                text = text_div.get_text(strip=True) if text_div else ""
+                txt_box = soup.select_one('div.txt-box')
+                if text_div and txt_box and txt_box in text_div.descendants:
+                    text_copy = bs4.BeautifulSoup(str(text_div), 'html.parser')
+                    for quoted in text_copy.select('div.txt-box'):
+                        quoted.decompose()
+                    text = text_copy.get_text(strip=True)
+                else:
+                    text = text_div.get_text(strip=True) if text_div else ""
                 # 提取转发内容
                 rt_con = ""
-                txt_box = soup.select_one('div.txt-box')
                 if txt_box:
                     # 获取除昵称外的纯文本内容
                     rt_con = txt_box.get_text(strip=True)
@@ -895,13 +921,20 @@ class QzoneAPI:
                         rt_con = ""
                 # 提取图片URL
                 image_urls, videos = _emotion_media_urls(detail) if detail else ([], [])
+                own_urls, repost_urls = [], []
+                if detail:
+                    own_urls, _ = _emotion_media_urls({k: v for k, v in detail.items() if k != "rt_con"})
+                    repost = detail.get("rt_con")
+                    repost_urls, _ = _emotion_media_urls(repost) if isinstance(repost, dict) else ([], [])
+                is_repost = bool(txt_box) or bool(detail and _has_repost(detail))
                 # 查找所有图片容器
-                img_box = soup.find('div', class_='img-box')
-                if img_box:
+                for img_box in soup.find_all('div', class_='img-box'):
                     for img in img_box.find_all('img'):
                         src = _normalize_media_url(img.get('src'))
                         if src and not src.startswith(('http://qzonestyle.gtimg.cn', 'https://qzonestyle.gtimg.cn')):
                             image_urls.append(src)
+                            if txt_box and txt_box in img.parents:
+                                repost_urls.append(src)
                 # TODO 临时视频处理办法（视频缩略图）
                 img_tag = soup.select_one('div.video-img img')
                 if img_tag:
@@ -911,7 +944,7 @@ class QzoneAPI:
                 # 去重URL
                 unique_urls = list(dict.fromkeys(image_urls))
                 # 获取图片描述
-                images = []
+                images, image_origins = [], []
                 for url in unique_urls:
                     try:
                         image_base64 = await self.get_image_base64_by_url(url)
@@ -920,6 +953,14 @@ class QzoneAPI:
                             continue
                         description = await image_manager.get_image_description(image_base64)
                         images.append(description)
+                        if url in own_urls and is_repost:
+                            image_origins.append("unknown")
+                        elif url in repost_urls:
+                            image_origins.append("repost")
+                        elif is_repost:
+                            image_origins.append("unknown")
+                        else:
+                            image_origins.append("own")
                     except Exception as e:
                         logger.warning(f'图片识别失败: {url} - {str(e)}')
                 # 获取视频url
@@ -981,6 +1022,8 @@ class QzoneAPI:
                     "created_time": created_time,  # 相对时间字符串
                     'content': text,
                     'images': images,
+                    'image_origins': image_origins,
+                    'is_repost': is_repost,
                     'videos': videos,
                     'rt_con': rt_con,
                     'comments': comments_list,
