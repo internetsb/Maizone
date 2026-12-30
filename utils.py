@@ -377,6 +377,22 @@ async def send_feed(topic: str) -> Tuple[bool, str]:
 
 
 # ========== 阅读特定用户空间 ==========
+def _feed_prompt_parts(feed: dict) -> tuple[str, str, bool, str]:
+    """Keep image descriptions with their known source; leave ambiguous media neutral."""
+    content = feed.get("content", "") or ""
+    rt_con = feed.get("rt_con", "") or ""
+    is_repost = bool(feed.get("is_repost") or rt_con.strip())
+    origins = feed.get("image_origins", [])
+    own, repost, unknown = [], [], []
+    for index, image in enumerate(feed.get("images", [])):
+        origin = origins[index] if index < len(origins) else ("unknown" if is_repost else "own")
+        {"own": own, "repost": repost}.get(origin, unknown).append(image)
+    content = "\n".join([part for part in [content, *own] if part])
+    rt_con = "\n".join([part for part in [rt_con, *repost] if part])
+    unknown_text = "\n".join(["来源未明确的配图：", *unknown]) if unknown else ""
+    return content, rt_con, is_repost, unknown_text
+
+
 async def read_feed(target_qq: str, enable_comment: bool = True) -> Tuple[bool, list[dict[str, Any]]]:
     """
     阅读指定QQ号最近的动态，根据配置进行点赞回复，并返回结果
@@ -425,11 +441,7 @@ async def read_feed(target_qq: str, enable_comment: bool = True) -> Tuple[bool, 
             await _mark_processed(fid)
             continue
         await asyncio.sleep(3 + random.random())
-        content = feed["content"]
-        if feed["images"]:
-            for image in feed["images"]:
-                content = content + image
-        rt_con = feed.get("rt_con", "")
+        content, rt_con, is_repost, unknown_text = _feed_prompt_parts(feed)
         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             # 进行评论（可关闭；也可由 LLM 选择不回复）
@@ -443,12 +455,12 @@ async def read_feed(target_qq: str, enable_comment: bool = True) -> Tuple[bool, 
                         "content": content,
                         "impression": impression
                     }
-                if not rt_con:
+                if not is_repost:
                     prompt_pre = config.read.prompt
                 else:
                     prompt_pre = config.read.rt_prompt
                     data["rt_con"] = rt_con
-                prompt = _with_skip_prompt(prompt_pre.format(**data), allow_skip)
+                prompt = _with_skip_prompt("\n".join(part for part in [prompt_pre.format(**data), unknown_text] if part), allow_skip)
                 logger.info(f"LLM生成prompt：{prompt}")
                 llm_response = await plugin_context.ctx.llm.generate(prompt, task_name=config.plugin.text_model)  # type: ignore
                 comment_message = llm_response.get("response", "")
@@ -517,12 +529,8 @@ async def monitor_read_feed() -> Tuple[bool, list[dict[str, Any]]]:
             continue
         # 提取说说信息
         await asyncio.sleep(3 + random.random())
-        content = feed["content"]
-        if feed["images"]:
-            for image in feed["images"]:
-                content = content + image
+        content, rt_con, is_repost, unknown_text = _feed_prompt_parts(feed)
         target_qq = feed["target_qq"]
-        rt_con = feed.get("rt_con", "")
         try:
             # 进行评论（可由 LLM 选择不回复）
             if random.random() <= comment_possibility:
@@ -545,12 +553,12 @@ async def monitor_read_feed() -> Tuple[bool, list[dict[str, Any]]]:
                     "content": content,
                     "impression": impression
                 }
-                if not rt_con:
+                if not is_repost:
                     prompt_pre = config.read.prompt
                 else:
                     prompt_pre = config.read.rt_prompt
                     data["rt_con"] = rt_con
-                prompt = _with_skip_prompt(prompt_pre.format(**data), allow_skip)
+                prompt = _with_skip_prompt("\n".join(part for part in [prompt_pre.format(**data), unknown_text] if part), allow_skip)
                 logger.info(f"正在评论'{target_qq}'的说说：{content[:30]}...")
                 response = await plugin_context.ctx.llm.generate(prompt, task_name=config.plugin.text_model)  # type: ignore
                 comment = response.get("response", "")
@@ -606,10 +614,9 @@ async def reply_feed() -> Tuple[bool, str]:
         fid = feed["tid"]
         # touch：自己的说说仍在回复窗口内时保持LRU活跃，防止评论记录被裁剪淘汰后重复回复
         await _mark_processed(fid)
-        content = feed["content"]
-        if feed["images"]:
-            for image in feed["images"]:
-                content = content + image
+        content, rt_con, is_repost, unknown_text = _feed_prompt_parts(feed)
+        if is_repost:
+            content = "\n".join([part for part in [content, "转发内容：", rt_con] if part])
         target_qq = feed["target_qq"]
         comments_list = feed["comments"]
         # 检查需要回复的评论
@@ -654,7 +661,7 @@ async def reply_feed() -> Tuple[bool, str]:
                     "comment_content": comment['content'],
                     "impression": impression,
                 }
-                prompt = prompt_pre.format(**data)
+                prompt = "\n".join(part for part in [prompt_pre.format(**data), unknown_text] if part)
                 logger.info(f"正在回复{comment['nickname']}的评论'{comment['content'][:30]}...'")
                 response = await plugin_context.ctx.llm.generate(prompt, task_name=config.plugin.text_model)  # type: ignore
                 reply_message = response.get("response", "")
